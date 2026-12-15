@@ -23,7 +23,7 @@ jobs:
 
       - name: App ka code banao
         run: |
-          mkdir -p app/src/main/java/com/vishu/nanu
+          mkdir -p app/src/main/java/com/vishu/nanu app/src/main/assets
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -46,9 +46,13 @@ jobs:
                   applicationId 'com.vishu.nanu'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
+          }
+
+          dependencies {
+              implementation 'ai.picovoice:porcupine-android:3.0.2'
           }
           EOF
 
@@ -102,35 +106,27 @@ jobs:
           import android.widget.Toast;
 
           public class MainActivity extends Activity {
-              private EditText keyBox;
+              private EditText picoBox;
+              private EditText geminiBox;
               private EditText modelBox;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  SharedPreferences prefs = getSharedPreferences("nanu", MODE_PRIVATE);
+                  SharedPreferences p = getSharedPreferences("nanu", MODE_PRIVATE);
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setPadding(48, 96, 48, 48);
 
                   TextView title = new TextView(this);
-                  title.setText("Nanu\n\nBolo: \"Hey Nanu, torch on karo\"\n");
-                  title.setTextSize(22);
+                  title.setText("Nanu\n\nStart dabao, phir \"hey nanu\" bolo.\nStop dabane par sunna band.\n");
+                  title.setTextSize(20);
                   root.addView(title);
 
-                  keyBox = new EditText(this);
-                  keyBox.setHint("Gemini API key");
-                  keyBox.setInputType(InputType.TYPE_CLASS_TEXT
-                          | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                  keyBox.setText(prefs.getString("key", ""));
-                  root.addView(keyBox);
-
-                  modelBox = new EditText(this);
-                  modelBox.setHint("Model");
-                  modelBox.setSingleLine(true);
-                  modelBox.setText(prefs.getString("model", "gemini-flash-latest"));
-                  root.addView(modelBox);
+                  picoBox = field("Picovoice AccessKey", p.getString("pico", ""), true, root);
+                  geminiBox = field("Gemini API key", p.getString("key", ""), true, root);
+                  modelBox = field("Model", p.getString("model", "gemini-flash-latest"), false, root);
 
                   Button start = new Button(this);
                   start.setText("Start");
@@ -146,32 +142,54 @@ jobs:
                   setContentView(root);
               }
 
+              private EditText field(String hint, String value, boolean secret, LinearLayout root) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  e.setSingleLine(true);
+                  if (secret) {
+                      e.setInputType(InputType.TYPE_CLASS_TEXT
+                              | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  }
+                  root.addView(e);
+                  return e;
+              }
+
               private void startNanu() {
+                  String pico = picoBox.getText().toString().trim();
                   getSharedPreferences("nanu", MODE_PRIVATE).edit()
-                          .putString("key", keyBox.getText().toString().trim())
+                          .putString("pico", pico)
+                          .putString("key", geminiBox.getText().toString().trim())
                           .putString("model", modelBox.getText().toString().trim())
                           .apply();
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          != PackageManager.PERMISSION_GRANTED) {
-                      String[] wanted = Build.VERSION.SDK_INT >= 33
-                              ? new String[]{Manifest.permission.RECORD_AUDIO,
-                                      Manifest.permission.POST_NOTIFICATIONS}
-                              : new String[]{Manifest.permission.RECORD_AUDIO};
-                      requestPermissions(wanted, 1);
+                  if (pico.isEmpty()) {
+                      Toast.makeText(this, "Picovoice AccessKey daalo", Toast.LENGTH_LONG).show();
                       return;
                   }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+                  }
                   startForegroundService(new Intent(this, NanuService.class));
-                  Toast.makeText(this, "Nanu sun raha hai", Toast.LENGTH_SHORT).show();
+                  Toast.makeText(this, "Nanu chalu", Toast.LENGTH_SHORT).show();
               }
 
               @Override
               public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          == PackageManager.PERMISSION_GRANTED) {
-                      startNanu();
-                  } else {
-                      Toast.makeText(this, "Mic permission zaroori hai",
-                              Toast.LENGTH_LONG).show();
+                  if (code == 1) {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                              == PackageManager.PERMISSION_GRANTED) {
+                          startNanu();
+                      } else {
+                          Toast.makeText(this, "Mic permission zaroori hai",
+                                  Toast.LENGTH_LONG).show();
+                      }
                   }
               }
           }
@@ -198,6 +216,9 @@ jobs:
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
           import android.speech.tts.UtteranceProgressListener;
+          import android.widget.Toast;
+
+          import ai.picovoice.porcupine.PorcupineManager;
 
           import org.json.JSONArray;
           import org.json.JSONObject;
@@ -210,20 +231,19 @@ jobs:
           import java.util.ArrayList;
           import java.util.Locale;
           import java.util.Scanner;
-          import java.util.regex.Matcher;
-          import java.util.regex.Pattern;
 
+          // Flow: Porcupine "hey nanu" sunta hai -> mic Porcupine se Speech ko milta hai
+          // -> command sunta hai -> jawab bolta hai -> phir wake word sunne lagta hai.
           public class NanuService extends Service implements RecognitionListener {
-              private static final Pattern WAKE =
-                      Pattern.compile("(nanu|nannu|नानू|नानु|नन्नू)", Pattern.CASE_INSENSITIVE);
-
               private final Handler main = new Handler(Looper.getMainLooper());
-              private final Runnable listenTask = this::listen;
+              private PorcupineManager porcupine;
               private SpeechRecognizer recognizer;
               private TextToSpeech tts;
+              private boolean ttsReady = false;
+              private boolean running = false;
+              private boolean wakeOn = false;
               private boolean busy = false;
-              private boolean alive = true;
-              private long awakeUntil = 0;
+              private Runnable afterSpeech;
 
               @Override
               public IBinder onBind(Intent intent) {
@@ -233,27 +253,28 @@ jobs:
               @Override
               public void onCreate() {
                   super.onCreate();
-                  NotificationChannel channel = new NotificationChannel(
-                          "nanu", "Nanu", NotificationManager.IMPORTANCE_LOW);
-                  getSystemService(NotificationManager.class)
-                          .createNotificationChannel(channel);
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                          new NotificationChannel("nanu", "Nanu", NotificationManager.IMPORTANCE_LOW));
                   Notification note = new Notification.Builder(this, "nanu")
-                          .setContentTitle("Nanu sun raha hai")
-                          .setContentText("Bolo: Hey Nanu")
+                          .setContentTitle("Nanu chalu hai")
+                          .setContentText("\"hey nanu\" bolo. Band karne ke liye app mein Stop dabao.")
                           .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setOngoing(true)
                           .build();
                   startForeground(1, note);
 
+                  running = true;
                   tts = new TextToSpeech(this, status -> {
                       if (status != TextToSpeech.SUCCESS) return;
                       tts.setLanguage(new Locale("hi", "IN"));
                       tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                           @Override public void onStart(String id) { }
-                          @Override public void onDone(String id) { resume(); }
-                          @Override public void onError(String id) { resume(); }
+                          @Override public void onDone(String id) { main.post(NanuService.this::finishSpeech); }
+                          @Override public void onError(String id) { main.post(NanuService.this::finishSpeech); }
                       });
+                      ttsReady = true;
                   });
-                  listen();
+                  startWake();
               }
 
               @Override
@@ -261,90 +282,137 @@ jobs:
                   return START_NOT_STICKY;
               }
 
-              private void listen() {
-                  if (!alive || busy) return;
+              // ---------- Wake word (Porcupine) ----------
+
+              private void startWake() {
+                  if (!running) return;
+                  String key = getSharedPreferences("nanu", MODE_PRIVATE).getString("pico", "");
+                  try {
+                      if (porcupine == null) {
+                          porcupine = new PorcupineManager.Builder()
+                                  .setAccessKey(key)
+                                  .setKeywordPath("hey_nanu.ppn")   // app/src/main/assets/ se
+                                  .build(this, index -> main.post(this::onWake));
+                      }
+                      if (!wakeOn) {
+                          porcupine.start();
+                          wakeOn = true;
+                      }
+                  } catch (Exception e) {
+                      fail("Wake word chalu nahi hua: " + e.getMessage());
+                  }
+              }
+
+              private void stopWake() {
+                  if (porcupine != null && wakeOn) {
+                      try {
+                          porcupine.stop();
+                      } catch (Exception ignored) { }
+                      wakeOn = false;
+                  }
+              }
+
+              private void onWake() {
+                  if (!running || !wakeOn || busy) return;
+                  stopWake();
+                  say("जी, बोलिए", this::listenCommand);
+              }
+
+              // ---------- Speech in / out ----------
+
+              private void listenCommand() {
+                  if (!running) return;
                   if (recognizer != null) recognizer.destroy();
                   recognizer = SpeechRecognizer.createSpeechRecognizer(this);
                   recognizer.setRecognitionListener(this);
-                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
+                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                  RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
                   recognizer.startListening(intent);
               }
 
-              private void listenLater(long delay) {
-                  main.removeCallbacks(listenTask);
-                  main.postDelayed(listenTask, delay);
-              }
-
-              private void resume() {
-                  main.post(() -> {
-                      busy = false;
-                      listenLater(300);
-                  });
-              }
-
-              private void say(String text) {
+              private void say(String text, Runnable next) {
                   busy = true;
+                  afterSpeech = next;
                   if (recognizer != null) recognizer.cancel();
-                  if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nanu")
+                  if (!ttsReady
+                          || tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nanu")
                           != TextToSpeech.SUCCESS) {
-                      resume();
+                      afterSpeech = null;
+                      busy = false;
+                      main.post(next);
                   }
+              }
+
+              private void finishSpeech() {
+                  busy = false;
+                  Runnable next = afterSpeech;
+                  afterSpeech = null;
+                  if (next != null && running) next.run();
+              }
+
+              private void fail(String msg) {
+                  main.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+                  stopSelf();
               }
 
               @Override
               public void onResults(Bundle results) {
                   ArrayList<String> list =
                           results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                  if (list != null && !list.isEmpty()) handle(list.get(0));
-                  if (!busy) listenLater(300);
+                  String cmd = (list != null && !list.isEmpty()) ? list.get(0).trim() : "";
+                  handle(cmd);
               }
 
-              private void handle(String heard) {
-                  Matcher m = WAKE.matcher(heard);
-                  String command;
-                  if (m.find()) {
-                      command = heard.substring(m.end()).trim();
-                  } else if (System.currentTimeMillis() < awakeUntil) {
-                      command = heard.trim();
+              @Override
+              public void onError(int error) {
+                  if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                      fail("Mic permission nahi hai");
+                      return;
+                  }
+                  if (busy) return;
+                  if (error == SpeechRecognizer.ERROR_NO_MATCH) {
+                      say("समझ नहीं आया", this::startWake);
                   } else {
+                      main.post(this::startWake);
+                  }
+              }
+
+              // ---------- Commands ----------
+
+              private void handle(String cmd) {
+                  if (cmd.isEmpty()) {
+                      say("समझ नहीं आया", this::startWake);
                       return;
                   }
-                  if (command.isEmpty()) {
-                      awakeUntil = System.currentTimeMillis() + 10000;
-                      say("जी, बोलिए");
-                      return;
-                  }
-                  awakeUntil = 0;
-                  String low = command.toLowerCase(Locale.ROOT);
-                  if (low.contains("torch") || low.contains("टॉर्च") || low.contains("टार्च")) {
+                  String low = cmd.toLowerCase(Locale.ROOT);
+                  if (low.contains("torch") || cmd.contains("टॉर्च") || cmd.contains("टार्च")) {
                       boolean off = low.contains("off") || low.contains("band")
-                              || low.contains("बंद") || low.contains("ऑफ");
+                              || cmd.contains("बंद") || cmd.contains("ऑफ");
                       torch(!off);
                   } else {
-                      ask(command);
+                      ask(cmd);
                   }
               }
 
               private void torch(boolean on) {
+                  String msg = "टॉर्च नहीं मिली";
                   try {
-                      CameraManager cameras =
-                              (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-                      for (String id : cameras.getCameraIdList()) {
-                          Boolean flash = cameras.getCameraCharacteristics(id)
+                      CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                      for (String id : cm.getCameraIdList()) {
+                          Boolean flash = cm.getCameraCharacteristics(id)
                                   .get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                           if (Boolean.TRUE.equals(flash)) {
-                              cameras.setTorchMode(id, on);
-                              say(on ? "टॉर्च चालू कर दी" : "टॉर्च बंद कर दी");
-                              return;
+                              cm.setTorchMode(id, on);
+                              msg = on ? "टॉर्च चालू कर दी" : "टॉर्च बंद कर दी";
+                              break;
                           }
                       }
-                      say("टॉर्च नहीं मिली");
                   } catch (Exception e) {
-                      say("टॉर्च नहीं चल पाई");
+                      msg = "टॉर्च नहीं चल पाई";
                   }
+                  say(msg, this::startWake);
               }
 
               private void ask(String question) {
@@ -352,21 +420,20 @@ jobs:
                   String key = prefs.getString("key", "");
                   String model = prefs.getString("model", "gemini-flash-latest");
                   if (key.isEmpty()) {
-                      say("पहले ऐप में API key डालिए");
+                      say("पहले ऐप में Gemini key डालिए", this::startWake);
                       return;
                   }
                   busy = true;
-                  if (recognizer != null) recognizer.cancel();
                   new Thread(() -> {
                       String answer;
                       try {
                           answer = gemini(key, model, question);
                       } catch (Exception e) {
-                          answer = "जवाब नहीं मिल पाया। इंटरनेट और API key check कीजिए।";
+                          answer = "जवाब नहीं मिल पाया। इंटरनेट check कीजिए।";
                       }
-                      String reply = answer;
+                      String reply = answer.isEmpty() ? "समझ नहीं आया" : answer;
                       main.post(() -> {
-                          if (alive) say(reply);
+                          if (running) say(reply, this::startWake);
                       });
                   }).start();
               }
@@ -394,61 +461,4 @@ jobs:
                   try (OutputStream out = c.getOutputStream()) {
                       out.write(body.toString().getBytes(StandardCharsets.UTF_8));
                   }
-                  if (c.getResponseCode() != 200) {
-                      return "API error " + c.getResponseCode();
-                  }
-                  String text;
-                  try (InputStream in = c.getInputStream();
-                       Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) {
-                      text = s.hasNext() ? s.next() : "";
-                  }
-                  JSONArray parts = new JSONObject(text).getJSONArray("candidates")
-                          .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
-                  StringBuilder answer = new StringBuilder();
-                  for (int i = 0; i < parts.length(); i++) {
-                      JSONObject part = parts.getJSONObject(i);
-                      if (!part.optBoolean("thought")) answer.append(part.optString("text"));
-                  }
-                  return answer.toString();
-              }
-
-              @Override
-              public void onError(int error) {
-                  if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                      stopSelf();
-                      return;
-                  }
-                  boolean quiet = error == SpeechRecognizer.ERROR_NO_MATCH
-                          || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
-                  if (!busy) listenLater(quiet ? 500 : 3000);
-              }
-
-              @Override public void onReadyForSpeech(Bundle params) { }
-              @Override public void onBeginningOfSpeech() { }
-              @Override public void onRmsChanged(float rms) { }
-              @Override public void onBufferReceived(byte[] buffer) { }
-              @Override public void onEndOfSpeech() { }
-              @Override public void onPartialResults(Bundle partial) { }
-              @Override public void onEvent(int type, Bundle params) { }
-
-              @Override
-              public void onDestroy() {
-                  alive = false;
-                  main.removeCallbacksAndMessages(null);
-                  if (recognizer != null) recognizer.destroy();
-                  if (tts != null) tts.shutdown();
-                  super.onDestroy();
-              }
-          }
-          EOF
-
-      - name: APK banao
-        run: gradle :app:assembleDebug --no-daemon
-
-      - name: APK ko Releases mein daalo
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Nanu.apk
-          gh release create "build-$GITHUB_RUN_NUMBER" Nanu.apk \
-            --title "Nanu build $GITHUB_RUN_NUMBER" --notes "Nanu.apk download karke install karo"
+                  if (c.getRespon
